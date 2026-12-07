@@ -4,8 +4,8 @@
 
 RAB_Lock = 1;
 
-RABuffs_Version = "0.13.1";
-RABuffs_DeciVersion = 0.131000;
+RABuffs_Version = "0.13.2";
+RABuffs_DeciVersion = 0.132000;
 
 RAB_DEFAULT_BAR_TEXTURE = "Interface\\AddOns\\Rabuffs\\bar";
 

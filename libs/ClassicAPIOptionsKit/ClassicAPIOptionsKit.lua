@@ -21,9 +21,21 @@ Lua 5.0 (WoW 1.12): scripts use the `this` and `arg1` globals, and there is no #
 
 Embedding: copy this file into the addon (libs\ClassicAPIOptionsKit\) and list it in the .toc before the file
 that builds the pages. Several addons can embed it; the newest version loaded wins.
+
+Search (VERSION 6): the Settings window's search box only reads list-style ("vertical layout") categories, and
+every kit page is a canvas page. So for each page the kit registers a hidden list-style category with
+redirectCategory set to the page's own category: the category list skips it, the search reads it and shows its
+matches under the page's name, and clicking that heading opens the page. Checkboxes, sliders, dropdowns and colour
+swatches appear in the results as retail controls that read and write the same setting. Built the first time the
+window opens; if any part of the Settings API is missing it is skipped and the pages work as before.
+
+Dropdowns (VERSION 6) are the retail style by default: ClassicAPI's DropdownButton with WowStyle1DropdownTemplate,
+the same dropdown its own Settings window uses. Pass style = "classic" on a Dropdown (or dropdownStyle = "classic"
+on Kit:NewPage for a whole page) for the 1.12 UIDropDownMenu one. Without ClassicAPI's menu system it falls back
+to classic.
 ]]
 
-local VERSION = 4
+local VERSION = 6
 if ClassicAPIOptionsKit and (ClassicAPIOptionsKit.version or 0) >= VERSION then return end
 local Kit = ClassicAPIOptionsKit or {}
 ClassicAPIOptionsKit = Kit
@@ -142,6 +154,36 @@ local function AddCategory(page, position)
 	end
 end
 
+-- ClassicAPI's Settings window sorts the top-level AddOns list by name, but shows a parent's children in the
+-- order they were added and ignores AddCategory's position (API.md, InterfaceOptions). So child pages are
+-- queued and added on the next frame, sorted by parent and then name: every page an addon builds in one go
+-- (at load, ADDON_LOADED, PLAYER_LOGIN...) lists alphabetically, whatever order the addon created them in.
+-- Kit:Open adds anything still queued first. (VERSION 5)
+function Kit.FlushPages()
+	local queue = Kit.pendingPages
+	Kit.pendingPages = nil
+	if not queue then return end
+	table.sort(queue, function(a, b)
+		if a.parent ~= b.parent then
+			return a.parent < b.parent
+		end
+		return string.upper(a.name) < string.upper(b.name)
+	end)
+	for _, page in ipairs(queue) do
+		AddCategory(page, page.kitPosition)
+	end
+end
+
+local function QueueChildPage(page)
+	Kit.pendingPages = Kit.pendingPages or {}
+	table.insert(Kit.pendingPages, page)
+	Kit.flushFrame = Kit.flushFrame or CreateFrame("Frame")
+	Kit.flushFrame:SetScript("OnUpdate", function()
+		this:SetScript("OnUpdate", nil)
+		Kit.FlushPages()
+	end)
+end
+
 local function RefreshControls(page)
 	page.updating = true -- sliders fire OnValueChanged when Update sets them; this stops that writing back
 	for _, control in ipairs(page.controls) do
@@ -159,8 +201,10 @@ end
 --   o.title    the heading on the page (defaults to name)
 --   o.subtitle a line of text under the heading
 --   o.bind     a Kit.Binder result, so controls can use key = "..."
---   o.position index in the AddOns list (InterfaceOptions_AddCategory lists children in add order)
+--   o.position index in the AddOns list. ClassicAPI's Settings window ignores it; child pages are added on the
+--              next frame in alphabetical order instead (see Kit.FlushPages)
 --   o.onShow   called each time the page is shown, before the controls refresh
+--   o.dropdownStyle  "retail" (default) or "classic", for every Dropdown on the page that doesn't pick its own
 function Kit:NewPage(o)
 	local page = CreateFrame("Frame")
 	page.name = o.name
@@ -168,6 +212,14 @@ function Kit:NewPage(o)
 	page.controls = {}
 	page.bind = o.bind
 	page.y = 0
+	page.kitTitle = o.title or o.name
+	page.dropdownStyle = o.dropdownStyle
+	Kit.allPages = Kit.allPages or {}
+	table.insert(Kit.allPages, page)
+	-- unique across every addon using the kit: page names repeat ("Tooltip", "Minimap"...), and the search
+	-- settings' variable names must not
+	Kit.pageCount = (Kit.pageCount or 0) + 1
+	page.kitId = Kit.pageCount
 
 	local heading = page:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
 	heading:SetPoint("TOPLEFT", page, "TOPLEFT", 16, -16)
@@ -238,13 +290,19 @@ function Kit:NewPage(o)
 	for name, fn in pairs(PageMethods) do
 		page[name] = fn
 	end
-	AddCategory(page, o.position)
+	if o.parent then
+		page.kitPosition = o.position
+		QueueChildPage(page)
+	else
+		AddCategory(page, o.position)
+	end
 	return page
 end
 
 -- Opens the window at a page (the page frame or its name). Prefers ClassicAPI's own copy of the function: an
 -- old Ace3 AceConfigDialog-3.0 replaces the global with one that opens its own window instead
 function Kit:Open(page)
+	Kit.FlushPages()
 	local open = (ClassicAPI and ClassicAPI.InterfaceOptionsFrame_OpenToCategory) or InterfaceOptionsFrame_OpenToCategory
 	open(page)
 end
@@ -252,6 +310,28 @@ end
 -- redraw every control on a page, e.g. after the addon changed a setting itself
 function PageMethods:Refresh()
 	RefreshControls(self)
+end
+
+-- Custom content (VERSION 6). Draw anything on page.scrollChild at page.y (it counts down from 0), then
+-- Advance by its height so the next control goes below it and the page scrolls far enough.
+function PageMethods:Advance(height)
+	self.y = self.y - height
+	self.scrollChild:SetHeight(-self.y)
+end
+
+-- Registers a custom control without moving the cursor: control.Update (if any) runs on every refresh, and with
+-- a setting {get, set, reset} it takes part in Cancel and Defaults. search, optional, puts it in the window's
+-- search results: {kind = "checkbox"|"slider"|"dropdown"|"color", label, tooltip, enabledIf, min, max, step,
+-- options, tags} (see the controls below for what each kind reads). Every control also takes o.searchTags, a
+-- list of extra words that find it in the search.
+function PageMethods:Track(control, setting, search)
+	control.setting = setting
+	if search then
+		search.setting = search.setting or setting
+		control.search = search
+	end
+	table.insert(self.controls, control)
+	return control
 end
 
 --------------
@@ -369,6 +449,8 @@ function PageMethods:Checkbox(o)
 		end
 		Colorize(text, IsEnabled(o))
 	end
+	check.search = {kind = "checkbox", label = o.label, tooltip = o.tooltip, enabledIf = o.enabledIf, setting = setting,
+		tags = o.searchTags}
 	AddControl(page, check, setting, 28)
 	return check
 end
@@ -438,6 +520,8 @@ function PageMethods:Slider(o)
 		Colorize(high, enabled, HIGHLIGHT_FONT_COLOR)
 		Colorize(value, enabled, HIGHLIGHT_FONT_COLOR)
 	end
+	slider.search = {kind = "slider", label = o.label, tooltip = o.tooltip, enabledIf = o.enabledIf, setting = setting,
+		min = o.min, max = o.max, step = step, format = Format, snap = Snap, tags = o.searchTags}
 	AddControl(page, slider, setting, 52)
 	return slider
 end
@@ -446,15 +530,154 @@ end
 -- GROUP_SIZE, each labelled with its first and last entry
 local MAX_FLAT, GROUP_SIZE = 30, 25
 
--- o: key/setting, label, tooltip, options = {{value = v, text = "Shown"}, ...} or a function returning that
--- list (read each time the menu opens, e.g. for LibSharedMedia lists that grow), width, enabledIf, indent, onSet
--- A saved value that isn't in the list (a custom font path, say) shows as itself.
+-- An entry with a `font` (a font file path) is drawn in that font, in the open list and in the closed box when it
+-- is the one selected, e.g. a font picker that previews each typeface (VERSION 6). The list's buttons are shared
+-- by every dropdown in the game, so the kit puts their own font back when the list closes.
+local function RememberFont(fontstring)
+	if not fontstring.kitDefaultFont then
+		local file, size, flags = fontstring:GetFont()
+		fontstring.kitDefaultFont = {file, size, flags}
+	end
+end
+
+-- keep: the fontstring is a dropdown's own closed-box text, not a button of the shared list, so the list closing
+-- must not put its font back
+local function SetEntryFont(fontstring, font, keep)
+	if not fontstring then return end
+	if font then
+		RememberFont(fontstring)
+		local d = fontstring.kitDefaultFont
+		fontstring:SetFont(font, d[2], d[3])
+		if not keep then
+			Kit.fontedButtons = Kit.fontedButtons or {}
+			Kit.fontedButtons[fontstring] = true
+		end
+	elseif fontstring.kitDefaultFont then
+		local d = fontstring.kitDefaultFont
+		fontstring:SetFont(d[1], d[2], d[3])
+	end
+end
+
+local function RestoreListFonts()
+	if not Kit.fontedButtons then return end
+	for fontstring in pairs(Kit.fontedButtons) do
+		SetEntryFont(fontstring, nil)
+	end
+	Kit.fontedButtons = nil
+end
+
+local function HookListFonts()
+	if Kit.listFontsHooked then return end
+	Kit.listFontsHooked = true
+	for level = 1, (UIDROPDOWNMENU_MAXLEVELS or 2) do
+		local list = getglobal("DropDownList"..level)
+		if list and list.HookScript then
+			-- through Kit so a newer kit's function runs
+			list:HookScript("OnHide", function() Kit.RestoreListFonts() end)
+		end
+	end
+end
+Kit.RestoreListFonts = RestoreListFonts
+
+-- Retail-style dropdown: ClassicAPI's DropdownButton + WowStyle1DropdownTemplate, built with the menu system
+-- (SetupMenu, radio entries). A DropdownButton has its own Update method, so the kit's control is a plain holder
+-- frame and the dropdown is kept on it. Returns nil if the frame type or template isn't available.
+local RETAIL_MAX_ROWS = 20 -- more entries than this scroll instead of growing past the screen
+
+local function RetailDropdownAvailable()
+	return DropdownButtonMixin and MenuUtil and true
+end
+
+local function RetailDropdown(page, o, setting, Options)
+	local indent = IndentOf(o)
+	local ok, dropdown = pcall(CreateFrame, "DropdownButton", NextName(), page.scrollChild, "WowStyle1DropdownTemplate")
+	if not ok or not dropdown or not dropdown.SetupMenu then return nil end
+
+	local title = page.scrollChild:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+	title:SetPoint("TOPLEFT", page.scrollChild, "TOPLEFT", 20 + indent, page.y - 4)
+	title:SetText(Label(o))
+	dropdown:SetPoint("TOPLEFT", page.scrollChild, "TOPLEFT", 20 + indent, page.y - 20)
+	dropdown:SetWidth(o.width or 180)
+	if o.tooltip and dropdown.SetTooltip then
+		dropdown:SetTooltip(function(tooltip)
+			tooltip:SetText(o.tooltip, 1, 1, 1, 1, 1)
+		end)
+	end
+
+	local holder = CreateFrame("Frame", nil, page.scrollChild)
+	holder.dropdown = dropdown
+
+	dropdown:SetupMenu(function(owner, rootDescription)
+		local options = Options()
+		if table.getn(options) > RETAIL_MAX_ROWS and rootDescription.SetScrollMode then
+			rootDescription:SetScrollMode(RETAIL_MAX_ROWS * 20)
+		end
+		for _, option in ipairs(options) do
+			local font = option.font
+			local radio = rootDescription:CreateRadio(option.text,
+				function(value) return value == setting.get() end,
+				function(value)
+					setting.set(value)
+					RefreshControls(page) -- other controls may show the same setting or depend on it
+				end,
+				option.value)
+			if font and radio and radio.AddInitializer then
+				radio:AddInitializer(function(button)
+					local text = button.fontString
+					if text then
+						local _, size, flags = text:GetFont()
+						text:SetFont(font, size or 12, flags)
+					end
+				end)
+			end
+		end
+	end)
+
+	holder.Update = function()
+		local current = setting.get()
+		local font = nil
+		for _, option in ipairs(Options()) do
+			if option.value == current then
+				font = option.font
+			end
+		end
+		-- shown when the saved value isn't one of the entries (a custom font path, say)
+		if dropdown.SetDefaultText then
+			dropdown:SetDefaultText(current ~= nil and tostring(current) or "")
+		end
+		-- rebuilding the menu while it's open (a pick refreshes the page) would replace it mid-click
+		if not (dropdown.IsMenuOpen and dropdown:IsMenuOpen()) then
+			dropdown:GenerateMenu()
+		end
+		if dropdown.Text then
+			SetEntryFont(dropdown.Text, font, true)
+		end
+		local enabled = IsEnabled(o)
+		if enabled then dropdown:Enable() else dropdown:Disable() end
+		Colorize(title, enabled, HIGHLIGHT_FONT_COLOR)
+	end
+	holder.search = {kind = "dropdown", label = o.label, tooltip = o.tooltip, enabledIf = o.enabledIf, setting = setting,
+		options = Options, tags = o.searchTags}
+	AddControl(page, holder, setting, 52)
+	return holder
+end
+
+-- o: key/setting, label, tooltip, options = {{value = v, text = "Shown", font = path}, ...} or a function
+-- returning that list (read each time the menu opens, e.g. for LibSharedMedia lists that grow), width,
+-- enabledIf, indent, onSet, style ("retail", the default, or "classic"). A saved value that isn't in the list
+-- (a custom font path, say) shows as itself. Retail returns a holder frame (the dropdown is holder.dropdown);
+-- classic returns the UIDropDownMenu frame.
 function PageMethods:Dropdown(o)
 	local page = self
 	local setting = SettingFor(page, o)
 	local function Options()
 		if type(o.options) == "function" then return o.options() or {} end
 		return o.options
+	end
+	local style = o.style or page.dropdownStyle or "retail"
+	if style == "retail" and RetailDropdownAvailable() then
+		local holder = RetailDropdown(page, o, setting, Options)
+		if holder then return holder end
 	end
 	local indent = IndentOf(o)
 	local title = page.scrollChild:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
@@ -509,18 +732,28 @@ function PageMethods:Dropdown(o)
 				RefreshControls(page) -- other controls may show the same setting or depend on it
 			end
 			UIDropDownMenu_AddButton(info, level)
+			if option.font then
+				HookListFonts()
+			end
+			local list = getglobal("DropDownList"..level)
+			if list and (option.font or Kit.fontedButtons) then
+				SetEntryFont(getglobal("DropDownList"..level.."Button"..list.numButtons.."NormalText"), option.font)
+			end
 		end
 	end
 	dropdown.Update = function(self)
 		local current = setting.get()
 		local shown = current and tostring(current) or ""
+		local font = nil
 		for _, option in ipairs(Options()) do
 			if option.value == current then
 				shown = option.text
+				font = option.font
 			end
 		end
 		self.selectedValue = current
 		boxText:SetText(shown)
+		SetEntryFont(boxText, font, true) -- boxText is this dropdown's own, so it keeps the font
 		-- there's no UIDropDownMenu_EnableDropDown in 1.12 FrameXML, so switch the button itself
 		local enabled = IsEnabled(o)
 		if button then
@@ -529,6 +762,8 @@ function PageMethods:Dropdown(o)
 		Colorize(title, enabled, HIGHLIGHT_FONT_COLOR)
 		Colorize(boxText, enabled, HIGHLIGHT_FONT_COLOR)
 	end
+	dropdown.search = {kind = "dropdown", label = o.label, tooltip = o.tooltip, enabledIf = o.enabledIf, setting = setting,
+		options = Options, tags = o.searchTags}
 	AddControl(page, dropdown, setting, 52)
 	return dropdown
 end
@@ -592,6 +827,8 @@ function PageMethods:Color(o)
 		Colorize(text, enabled, HIGHLIGHT_FONT_COLOR)
 		border:SetTexture(enabled and 1 or 0.4, enabled and 1 or 0.4, enabled and 1 or 0.4, 1)
 	end
+	swatch.search = {kind = "color", label = o.label, tooltip = o.tooltip, enabledIf = o.enabledIf, setting = setting,
+		tags = o.searchTags}
 	AddControl(page, swatch, setting, 26)
 	return swatch
 end
@@ -770,4 +1007,202 @@ function PageMethods:Button(o)
 	SetTooltip(button, o.tooltip)
 	Advance(self, 32)
 	return button
+end
+
+------------
+-- Search --
+------------
+
+-- Every ClassicAPI Settings call the index needs. Missing any (an older ClassicAPI): no index, pages unchanged.
+local function SearchAvailable()
+	return Settings and SettingsPanel and Settings.RegisterVerticalLayoutCategory and Settings.RegisterAddOnCategory
+		and Settings.RegisterProxySetting and Settings.CreateCheckbox and Settings.CreateSlider
+		and Settings.CreateSliderOptions and Settings.CreateDropdown and Settings.CreateControlTextContainer
+		and Settings.CreateColorSwatch and SettingsPanel.GetAllCategories and SettingsPanel.GetLayout
+end
+
+-- the window's category for a page: InterfaceOptions_AddCategory sets its ID to the page's name. Checked
+-- against the category's frame, in case another category has the same name.
+local function CategoryOfPage(page)
+	local function Matches(category)
+		local layout = SettingsPanel:GetLayout(category)
+		return layout and layout.GetFrame and layout:GetFrame() == page
+	end
+	local category = Settings.GetCategory and Settings.GetCategory(page.name)
+	if category and Matches(category) then return category end
+	local function Find(list)
+		for _, c in ipairs(list or {}) do
+			if Matches(c) then return c end
+			local found = Find(c:GetSubcategories())
+			if found then return found end
+		end
+	end
+	return Find(SettingsPanel:GetAllCategories())
+end
+
+-- the retail colour swatch keeps "aarrggbb" strings; kit colours are {r, g, b} or {r, g, b, a}
+local function HexOfColor(c)
+	c = c or {1, 1, 1}
+	local function B(v) return math.floor((v or 1) * 255 + 0.5) end
+	return string.format("ff%02x%02x%02x", B(c[1]), B(c[2]), B(c[3]))
+end
+
+local function ColorOfHex(hex, old)
+	local r = tonumber(string.sub(hex, 3, 4), 16) / 255
+	local g = tonumber(string.sub(hex, 5, 6), 16) / 255
+	local b = tonumber(string.sub(hex, 7, 8), 16) / 255
+	if old and old[4] then
+		return {r, g, b, old[4]} -- the swatch has no opacity, so keep the saved one
+	end
+	return {r, g, b}
+end
+
+-- a change made in the search results: write it, then redraw the page if it is the one showing
+local function AfterSearchSet(page)
+	if page:IsShown() then
+		RefreshControls(page)
+	end
+end
+
+-- Every proxy has a nil default. The window's Defaults > All Settings calls SetValueToDefault on every registered
+-- setting and skips those with no default; it also runs each page's own default, which resets the real values.
+-- A made-up default here (false, the slider's min...) would overwrite them.
+local function IndexControl(page, index, control)
+	local s = control.search
+	if not s or not s.setting or not s.label or s.label == "" then return end
+	local category = page.kitSearchCategory
+	local setting = s.setting
+	local variable = "ClassicAPIOptionsKit."..page.kitId.."."..index
+	local initializer
+
+	if s.kind == "checkbox" then
+		local proxy = Settings.RegisterProxySetting(category, variable, "boolean", s.label, nil,
+			function() return setting.get() and true or false end,
+			function(value)
+				setting.set(value and true or false)
+				AfterSearchSet(page)
+			end)
+		initializer = Settings.CreateCheckbox(category, proxy, s.tooltip)
+
+	elseif s.kind == "slider" then
+		local min, max = s.min or 0, s.max or 1
+		local proxy = Settings.RegisterProxySetting(category, variable, "number", s.label, nil,
+			function()
+				local value = setting.get()
+				if type(value) ~= "number" then return min end
+				return value
+			end,
+			function(value)
+				if s.snap then value = s.snap(value) end
+				if value ~= setting.get() then
+					setting.set(value)
+					AfterSearchSet(page)
+				end
+			end)
+		local options = Settings.CreateSliderOptions(min, max, s.step or 1)
+		if options.SetLabelFormatter and MinimalSliderWithSteppersMixin and MinimalSliderWithSteppersMixin.Label then
+			local format = s.format or function(value) return tostring(value) end
+			options:SetLabelFormatter(MinimalSliderWithSteppersMixin.Label.Right, format)
+		end
+		initializer = Settings.CreateSlider(category, proxy, options, s.tooltip)
+
+	elseif s.kind == "dropdown" then
+		local function Options()
+			if type(s.options) == "function" then return s.options() or {} end
+			return s.options or {}
+		end
+		-- a setting has one value type, taken from the entries; mixed types can't be shown, so skip those
+		local list = Options()
+		local valueType = list[1] and type(list[1].value)
+		for _, option in ipairs(list) do
+			if type(option.value) ~= valueType then valueType = nil end
+		end
+		if valueType ~= "string" and valueType ~= "number" and valueType ~= "boolean" then return end
+		local proxy = Settings.RegisterProxySetting(category, variable, valueType, s.label, nil,
+			function()
+				local value = setting.get()
+				if type(value) ~= valueType then
+					local first = Options()[1]
+					return first and first.value or list[1].value
+				end
+				return value
+			end,
+			function(value)
+				if value ~= setting.get() then
+					setting.set(value)
+					AfterSearchSet(page)
+				end
+			end)
+		local function Entries()
+			local container = Settings.CreateControlTextContainer()
+			for _, option in ipairs(Options()) do
+				container:Add(option.value, option.text)
+			end
+			return container:GetData()
+		end
+		initializer = Settings.CreateDropdown(category, proxy, Entries, s.tooltip)
+
+	elseif s.kind == "color" then
+		local proxy = Settings.RegisterProxySetting(category, variable, "string", s.label, nil,
+			function() return HexOfColor(setting.get()) end,
+			function(value)
+				if value ~= HexOfColor(setting.get()) then
+					setting.set(ColorOfHex(value, setting.get()))
+					AfterSearchSet(page)
+				end
+			end)
+		initializer = Settings.CreateColorSwatch(category, proxy, s.tooltip)
+	end
+
+	if initializer then
+		if s.enabledIf and initializer.AddModifyPredicate then
+			initializer:AddModifyPredicate(function() return s.enabledIf() and true or false end)
+		end
+		-- the page's title too, so searching for a page lists everything on it
+		if initializer.AddSearchTags and page.kitTitle then
+			initializer:AddSearchTags(page.kitTitle)
+		end
+		-- o.searchTags: more words that find it, e.g. the module a control belongs to on a shared page
+		if initializer.AddSearchTags and s.tags then
+			for _, tag in ipairs(s.tags) do
+				initializer:AddSearchTags(tag)
+			end
+		end
+	end
+end
+
+-- Indexes every page's controls that aren't indexed yet. Runs when the Settings window opens, so pages built at
+-- any time before that are included, and a page that gained controls since is topped up.
+function Kit.BuildSearchIndex()
+	if not SearchAvailable() then return end
+	Kit.FlushPages()
+	for _, page in ipairs(Kit.allPages or {}) do
+		local count = table.getn(page.controls)
+		if (page.kitIndexed or 0) < count then
+			if not page.kitSearchCategory then
+				local target = CategoryOfPage(page)
+				if target then
+					local category = Settings.RegisterVerticalLayoutCategory("Search: "..page.name)
+					if category then
+						category.redirectCategory = target -- hides it from the list; search shows the page instead
+						Settings.RegisterAddOnCategory(category)
+						page.kitSearchCategory = category
+					end
+				end
+			end
+			if page.kitSearchCategory then
+				for i = (page.kitIndexed or 0) + 1, count do
+					pcall(IndexControl, page, i, page.controls[i]) -- one bad control mustn't stop the rest
+				end
+				page.kitIndexed = count
+			end
+		end
+	end
+end
+
+if SettingsPanel and SettingsPanel.HookScript and not Kit.searchHooked then
+	Kit.searchHooked = true
+	SettingsPanel:HookScript("OnShow", function()
+		pcall(Kit.BuildSearchIndex) -- through Kit, so the newest kit's version runs
+	end)
 end

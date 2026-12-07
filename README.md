@@ -19,6 +19,7 @@ Extract the release zip into `Interface\AddOns` (it contains the `Rabuffs` folde
 
 ### Version history
 
+- **0.13.2** - Class colours in tooltips and chat now follow the game's class colours, read live: CUSTOM_CLASS_COLORS (class-colour addons) first, then RAID_CLASS_COLORS, so a colour you change in game is used straight away. The options kit is updated to version 6: AddOn Options pages list alphabetically, the options search finds RABuffs settings, and dropdowns use the modern style.
 - **0.13.1** - New Appearance options page: bar texture (any texture path), bar height and bar width, and separate tick boxes to hide the title bar, the window background and the window border. With the title bar hidden, drag any bar to move the window. Right-clicking a bar opens the window menu. "Preview bar window" shows the window and every bar while the options are open, whatever the group, combat and hide-active settings.
 - **0.13.0** - First ClassicAPI edition (everything above).
 

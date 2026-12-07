@@ -10,7 +10,10 @@ RAB_Sync_HideMasks = {
 RAB_Versions = {}; -- [Realm.Name] = {name=Name,v=display,d=compare,l=lastseen}.
 RAB_VersionTime = 0;
 
-RAB_Chat_Colors = {
+-- Class colour codes, looked up as RAB_Chat_Colors["Shaman"]. Each lookup reads the game's class colours
+-- live: CUSTOM_CLASS_COLORS (class-colour addons) first, then RAID_CLASS_COLORS, so a colour changed in
+-- game is used straight away. The fixed codes are the last resort. A name that isn't a class gives nil.
+local RAB_FallbackClassColors = {
     Hunter  = "|cffaad372",
     Warrior = "|cffc69b6d",
     Rogue   = "|cfffff468",
@@ -21,6 +24,27 @@ RAB_Chat_Colors = {
     Shaman  = "|cff0070de",
     Paladin = "|cfff48cba"
 };
+local RAB_ClassColorCache = {}; -- [class] = { r, g, b, code }, so an unchanged colour builds no new string
+
+RAB_Chat_Colors = setmetatable({}, {
+    __index = function(_, class)
+        if (type(class) ~= "string" or RAB_FallbackClassColors[class] == nil) then
+            return nil;
+        end
+        local token = string.upper(class);
+        local c = (CUSTOM_CLASS_COLORS and CUSTOM_CLASS_COLORS[token]) or (RAID_CLASS_COLORS and RAID_CLASS_COLORS[token]);
+        if (c == nil or c.r == nil or c.g == nil or c.b == nil) then
+            return RAB_FallbackClassColors[class];
+        end
+        local cached = RAB_ClassColorCache[class];
+        if (cached == nil or cached[1] ~= c.r or cached[2] ~= c.g or cached[3] ~= c.b) then
+            cached = { c.r, c.g, c.b, string.format("|cff%02x%02x%02x",
+                math.floor(c.r * 255 + 0.5), math.floor(c.g * 255 + 0.5), math.floor(c.b * 255 + 0.5)) };
+            RAB_ClassColorCache[class] = cached;
+        end
+        return cached[4];
+    end
+});
 
 StaticPopupDialogs["RAB_MSG"] = {
     button1 = TEXT(OKAY),
